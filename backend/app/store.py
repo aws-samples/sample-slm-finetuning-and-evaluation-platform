@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from abc import ABC, abstractmethod
 from functools import lru_cache
 from pathlib import Path
@@ -80,6 +81,12 @@ class StateStore(ABC):
     @abstractmethod
     def write_root_json(self, filename: str, data: dict[str, Any]) -> None:
         """Write (overwrite) a root-level JSON doc."""
+
+    # --- local working copies -----------------------------------------------
+    def empty_scratch(self) -> None:
+        """Remove every working copy this store keeps OUTSIDE its durable home.
+        Nothing to do for a store whose workdir IS the data (local disk)."""
+        return None
 
 
 class LocalStore(StateStore):
@@ -216,6 +223,21 @@ class CloudStore(StateStore):
             if path.is_file():
                 rel = path.relative_to(d).as_posix()
                 self._s3.upload_file(str(path), self.bucket, f"{prefix}/{rel}")
+
+    def empty_scratch(self) -> None:
+        """Remove everything under the scratch root: every key's working copy, of
+        every tenant. Durable state is untouched — it lives in S3, and `workdir`
+        materializes a key again the next time it is asked for.
+
+        The root is held as a real folder: a link standing in its place is removed
+        as the name it is and never followed, and nothing below the root is
+        followed out of it (rmtree removes a link, not what it points at). Raises
+        where something could not be removed."""
+        root = self._scratch
+        if root.is_symlink() or (root.exists() and not root.is_dir()):
+            root.unlink()
+        elif root.is_dir():
+            shutil.rmtree(root)
 
     def dir_exists(self, collection: str, key: str) -> bool:
         prefix = self._key_prefix(collection, key) + "/"
@@ -370,6 +392,10 @@ class TenantStore(StateStore):
     def commit(self, collection: str, key: str) -> None:
         # Writes ALWAYS target the user's own tenant — never the shared samples.
         return self._base.commit(self._scope(collection), key)
+
+    def empty_scratch(self) -> None:
+        # Not tenant-scoped: the base store's scratch root holds every tenant's copies.
+        return self._base.empty_scratch()
 
     def dir_exists(self, collection: str, key: str) -> bool:
         if self._base.dir_exists(self._scope(collection), key):

@@ -2622,10 +2622,10 @@ def reward_domain_check(req: RewardDomainCheckRequest) -> dict:
 
 @app.post("/api/reward-functions/try")
 def try_reward_fn(req: RewardTryRequest) -> dict:
-    """Dry-run a reward against ONE sample (response, ground_truth) — IN-PROCESS,
-    no AWS, no billable run — so the user sees the score the deployed Lambda would
-    return BEFORE launching GRPO. Source = `rewardId` (saved), `snippet` (editor
-    code), or `metric` (the generated metric snippet). Returns {score} or 400."""
+    """Dry-run a reward against ONE sample (response, ground_truth) — in a sandboxed
+    child process, no AWS, no billable run — so the user sees the score the deployed
+    Lambda would return BEFORE launching GRPO. Source = `rewardId` (saved), `snippet`
+    (editor code), or `metric` (the generated metric snippet). Returns {score} or 400."""
     from .reward_functions import (
         RewardError,
         get_reward_function,
