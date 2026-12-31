@@ -545,6 +545,7 @@ def test_the_parent_is_non_dumpable_before_the_child_is_spawned(monkeypatch):
 
 
 @pytest.mark.skipif(not LINUX, reason="/proc/<pid>/environ is Linux")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any process's environ, whatever its dumpable flag")
 def test_a_same_uid_child_cannot_read_the_parents_environment(monkeypatch):
     """The read itself, end to end. The probe stands in for an escaped snippet: a
     `-I` child spawned with the sandbox's exact Popen arguments that opens
