@@ -16,26 +16,30 @@ What a reward function is, concretely:
   * the Lambda is registered as a SageMaker Evaluator (type RewardFunction); its
     hub-content ARN is passed to RLVRTrainer(custom_reward_function=...).
 
-SAFETY. Two execution sites, two different exposures:
+SAFETY. Two execution sites, ONE boundary:
 
-  * At TRAINING time the snippet runs in the user's own least-privilege reward
-    Lambda (their data, their logic), and the handler wraps every per-row call so a
-    raising/NaN reward scores 0.0 — a bad row can never crash the billable GRPO
-    loop. validate_snippet runs before packaging, so the AST rules are the only
-    guard there: that Lambda imports the snippet with ordinary Python semantics.
-  * The DRY-RUN (`try_reward`, POST /api/reward-functions/try) runs in-process in
-    the shared, privileged backend Lambda, whose role can read the Hugging Face
+  * The DRY-RUN (`try_reward`, POST /api/reward-functions/try) previews a snippet
+    before any Lambda exists, so it has to execute it on the platform's side of the
+    fence — next to the shared backend Lambda, whose role can read the Hugging Face
     token secret, read and write every tenant's S3 prefix, and create SageMaker
-    training jobs. That path gets a restricted `__builtins__` AND an `__import__`
-    that returns _SafeModule façades rather than real modules, because a real
-    module is a doorway back into the interpreter: `collections._sys` is the `sys`
-    module, so an import allowlist of nothing but "harmless" stdlib was escapable.
+    training jobs. It does that in a credential-free CHILD PROCESS
+    (`sandbox_runner.run_snippet`), never in the backend's own process. Do not move
+    that execution back in-process: an AST allowlist, a restricted `__builtins__`
+    and module façades read like a jail and are not one — a real function handed
+    out by a façade still carries references into the interpreter, and string
+    formatting can read an attribute that is named only inside a text, so no
+    private name ever appears in the code. The reason is written out in
+    sandbox_runner's module docstring.
+  * At TRAINING time the snippet runs in the user's own least-privilege reward
+    Lambda (their data, their logic). The handler (reward_templates/handler.py)
+    runs it through the SAME sandbox child — sandbox_runner.py ships in the zip —
+    and a raising/NaN row scores 0.0, so a bad row can never crash the billable
+    GRPO loop.
 
-Neither layer makes executing user-authored Python in a privileged process safe by
-construction. The stronger design is to run the dry-run in the same throwaway
-least-privilege Lambda the deploy path already builds; this is defence in depth
-until then. Heavy AWS calls (Lambda create, Evaluator.create) are kept behind small
-functions so the registry/validation layer is unit-testable.
+validate_snippet, the restricted builtins and the façades stay as DEFENCE IN DEPTH
+and for an actionable editor error; the boundary is the child process. Heavy AWS
+calls (Lambda create, Evaluator.create) are kept behind small functions so the
+registry/validation layer is unit-testable.
 """
 from __future__ import annotations
 
@@ -43,6 +47,7 @@ import ast
 import hashlib
 import io
 import json
+import os
 import re
 import zipfile
 from dataclasses import dataclass, field
@@ -50,6 +55,12 @@ from pathlib import Path
 from typing import Any
 
 from .reward_templates import scoring
+from .sandbox_runner import (
+    ALLOWED_IMPORTS,
+    MODULE_EXPORTS,
+    SAFE_BUILTIN_NAMES,
+    sandbox_globals,
+)
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "reward_templates"
 # Registry doc (GLOBAL root json) keyed by tenant → {rewardId: {...}} so reward
@@ -63,32 +74,19 @@ class RewardError(ValueError):
 
 # --- snippet validation ---------------------------------------------------- #
 
-# What a snippet may import, and WHICH NAMES of each module it may touch. `scoring`
-# is our eval.py mirror; the rest are safe stdlib for parsing/measuring answers.
+# What a snippet may import, and WHICH NAMES of each module it may touch — the
+# single allowlist, shared with the sandbox child (sandbox_runner), so validation
+# and execution can never disagree about what is importable. `scoring` is our
+# eval.py mirror; the rest are safe stdlib for parsing/measuring answers.
 #
 # The per-module name list is load-bearing, not documentation. A live module object
 # carries private references straight back into the interpreter — `collections._sys`
 # IS the `sys` module, so `collections._sys.modules["os"]` used to be a complete
-# escape from an allowlist containing nothing but "harmless" stdlib. `_safe_import`
-# therefore hands out a _SafeModule façade built from these names instead of the
-# real module, so there is no edge to walk in the first place.
-_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
-    "scoring": ("score", "extract_answer", "METRIC_NAMES"),
-    "json": ("loads", "dumps", "JSONDecodeError"),
-    "re": ("compile", "escape", "findall", "finditer", "fullmatch", "match",
-           "search", "split", "sub", "subn",
-           "DOTALL", "IGNORECASE", "MULTILINE", "VERBOSE", "I", "M", "S", "X"),
-    "math": ("ceil", "copysign", "e", "exp", "fabs", "floor", "fsum", "inf",
-             "isclose", "isfinite", "isinf", "isnan", "log", "log2", "log10",
-             "nan", "pi", "sqrt", "tau", "trunc"),
-    "string": ("ascii_letters", "ascii_lowercase", "ascii_uppercase", "capwords",
-               "digits", "hexdigits", "octdigits", "printable", "punctuation",
-               "whitespace"),
-    # namedtuple is deliberately absent: it builds a class via exec internally and
-    # a reward function has no need for it.
-    "collections": ("Counter", "OrderedDict", "defaultdict", "deque"),
-}
-_ALLOWED_IMPORTS = frozenset(_MODULE_EXPORTS)
+# escape from an allowlist containing nothing but "harmless" stdlib. The sandbox
+# therefore hands out a read-only façade built from these names instead of the
+# real module, and the from-import rule below is built from the same list.
+_MODULE_EXPORTS = MODULE_EXPORTS
+_ALLOWED_IMPORTS = ALLOWED_IMPORTS
 # Builtins that have no business in a pure scoring function. Most are already
 # absent from _SAFE_BUILTIN_NAMES; naming them here turns a confusing NameError at
 # exec time into an actionable validation error at author time.
@@ -98,23 +96,54 @@ _FORBIDDEN_CALLS = {
     "getattr", "setattr", "delattr", "hasattr",
     "type", "object", "super", "memoryview", "breakpoint", "help",
 }
+# NON-dunder attributes that reach the interpreter's own state. These are the
+# reason the private-name rule below is not sufficient on its own: `g.gi_frame.f_back`
+# walks from an ordinary generator to the CALLER's frame — and thus to the real,
+# unrestricted builtins — without a single underscore-prefixed name appearing anywhere.
+_FORBIDDEN_ATTRS = frozenset({
+    "gi_frame", "gi_code", "gi_yieldfrom", "cr_frame", "cr_code", "cr_await",
+    "ag_frame", "ag_code", "tb_frame", "tb_next", "f_back", "f_globals",
+    "f_builtins", "f_locals", "f_code", "func_globals", "func_code", "im_func",
+    "im_self",
+})
+# Attributes WITHOUT an underscore that hand out a class the snippet was not given.
+# `mro` is a type's method-resolution list, and every builtin type's list ends in
+# `object` — the class every object is an instance of.
+_FORBIDDEN_CLASS_ATTRS = frozenset({"mro"})
+
+
+def _docstring_nodes(tree: ast.AST) -> set[int]:
+    """ids of the string Constants that are docstrings, so the literal rule below
+    can skip them: a snippet is free to *describe* dunder machinery in prose."""
+    out: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+            continue
+        body = getattr(node, "body", None) or []
+        if (body and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)):
+            out.add(id(body[0].value))
+    return out
 
 
 def validate_snippet(snippet: str) -> None:
     """Parse-validate a user reward snippet. Must define `reward(response,
     ground_truth)`; may import only the allowlisted modules; must not use eval/
-    exec/open/etc. or reference ANY private (`_`-prefixed) name or attribute.
+    exec/open/etc., reference ANY private (`_`-prefixed) name or attribute, touch
+    frame/traceback introspection or a type's `mro`, carry a dunder inside a
+    string literal, or use a `match` statement.
     Raises RewardError with an actionable message.
 
-    This is the FIRST of two layers, and it is the error-message layer: it rejects
-    escapes at parse time so the author sees something actionable. The isolation
-    itself is `_safe_import`'s _SafeModule façades plus the restricted
-    `__builtins__` in `try_reward`, and at training time the per-row try/except and
-    the reward Lambda's own least-privilege role. Do NOT rely on this AST pass
-    alone as a security boundary — an AST blocklist is inherently bypassable, which
-    is why the façades exist. It DOES carry real weight on the deploy path, though:
-    build_lambda_zip validates before packaging, and the packaged Lambda imports
-    the snippet with ordinary Python semantics and no sandbox."""
+    DEFENCE IN DEPTH, NOT THE BOUNDARY. A static check over a language with
+    reflection cannot be complete (see sandbox_runner's module docstring) — a text
+    put together at run time is seen by no parser. What makes an untrusted snippet
+    safe to run is that it runs in another process with no credentials
+    (sandbox_runner.run_snippet), at the dry run and in the packaged reward Lambda
+    alike; what this function buys is that the common mistakes and the known escape
+    shapes get named back to the author at edit time instead of dying obscurely in
+    a subprocess."""
     if not snippet or not snippet.strip():
         raise RewardError("reward snippet is empty")
     try:
@@ -123,6 +152,7 @@ def validate_snippet(snippet: str) -> None:
         raise RewardError(f"snippet has a syntax error: {e.msg} (line {e.lineno})") from e
 
     has_reward = False
+    docstrings = _docstring_nodes(tree)
     for node in ast.walk(tree):
         # must define reward(response, ground_truth)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "reward":
@@ -204,9 +234,42 @@ def validate_snippet(snippet: str) -> None:
                 f"use of the private name {node.id!r} is not allowed in a reward "
                 "snippet (anything starting with '_' is rejected)"
             )
+        # Belt-and-braces for the frame/traceback/generator introspection names,
+        # which are NOT underscore-prefixed and so slip past the rule above — each is
+        # a route from an ordinary object to the calling frame's real builtins.
+        if isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_ATTRS:
+            raise RewardError(
+                f"attribute access ({node.attr}) is not allowed in a reward snippet: "
+                "frame and traceback introspection has no place in a scoring function"
+            )
+        if isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_CLASS_ATTRS:
+            raise RewardError(
+                f"attribute access ({node.attr}) is not allowed in a reward snippet: "
+                "a scoring function has no use for a type's method-resolution list"
+            )
         # `global`/`nonlocal` would let a snippet rebind a name the sandbox owns.
         if isinstance(node, (ast.Global, ast.Nonlocal)):
             raise RewardError("global/nonlocal are not allowed in a reward snippet")
+        # A `match` statement reads attributes that no rule above sees: the keyword
+        # of a class pattern (`case cls(name=x)`) stands in the syntax tree as a
+        # plain string of the pattern node, not as an attribute node, so a private
+        # attribute could be read through it. A scoring function needs no `match`.
+        if isinstance(node, getattr(ast, "Match", ())):
+            raise RewardError(
+                "a match statement is not allowed in a reward snippet (use if/elif)"
+            )
+        # Forbid a dunder carried in a string LITERAL. The name rules above match
+        # names the parser produced; a literal smuggles the same name past them,
+        # through string formatting (an attribute named inside the text, with no
+        # `.` in the AST) or through a subscript. Docstrings are exempt so a snippet
+        # may still explain itself.
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and "__" in node.value and id(node) not in docstrings):
+            raise RewardError(
+                "a string containing '__' is not allowed in a reward snippet: it is "
+                "how attribute access is smuggled past the checks above "
+                "(use an f-string for messages, and plain attribute access for data)"
+            )
 
     # ALLOWLIST every free name the snippet reads. This is the real guard, and it
     # replaces a blocklist that could be sidestepped by renaming: `e = eval` binds a
@@ -295,111 +358,31 @@ def _bound_names(tree: ast.AST) -> set[str]:
     return names
 
 
-# --- restricted execution sandbox (dry-run) -------------------------------- #
+# --- restricted execution namespace (defence in depth) --------------------- #
 
-# Builtins a pure scoring function legitimately needs. Everything capable of
-# reaching the filesystem/network/interpreter — eval/exec/compile/open/input/
-# __import__/globals/locals/vars/getattr/setattr/type/object/super/… — is
-# DELIBERATELY omitted, so a snippet exec'd with this as its ONLY `__builtins__`
-# cannot break out even if it slips past validate_snippet. `__import__` is
-# replaced with `_safe_import` (allowlist-gated) so `import scoring` still works.
-_SAFE_BUILTIN_NAMES = frozenset({
-    "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes", "chr",
-    "complex", "dict", "divmod", "enumerate", "filter", "float", "format",
-    "frozenset", "hex", "int", "isinstance", "issubclass", "iter", "len", "list",
-    "map", "max", "min", "next", "oct", "ord", "pow", "print", "range", "repr",
-    "reversed", "round", "set", "slice", "sorted", "str", "sum", "tuple", "zip",
-    # exception types a reward may raise/catch
-    "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
-    "ZeroDivisionError", "ArithmeticError", "AttributeError", "StopIteration",
-    "RuntimeError",
-})
-
-
-class _SafeModule:
-    """A read-only façade exposing only the allowlisted names of one module.
-
-    `_safe_import` returns these instead of real module objects. The distinction is
-    the whole point: a live module is a doorway back into the interpreter, because
-    modules keep private aliases to their own imports. `collections._sys` is the
-    real `sys` module, so a snippet that got hold of the genuine `collections` could
-    reach `sys.modules["os"]` and run anything — with an import allowlist that
-    looked entirely harmless. A façade has no such edge.
-
-    `__getattribute__` (not `__getattr__`) is overridden so that EVERY lookup goes
-    through the allowlist, including dunders — there is no `__class__` to pivot off
-    even if a snippet somehow defeats validate_snippet.
-    """
-
-    __slots__ = ("_name", "_exports")
-
-    def __init__(self, name: str, exports: dict[str, Any]) -> None:
-        object.__setattr__(self, "_name", name)
-        object.__setattr__(self, "_exports", exports)
-
-    def __getattribute__(self, item: str) -> Any:
-        exports = object.__getattribute__(self, "_exports")
-        if item in exports:
-            return exports[item]
-        modname = object.__getattribute__(self, "_name")
-        raise AttributeError(
-            f"{modname}.{item} is not available to a reward snippet "
-            f"(allowed: {', '.join(sorted(exports))})"
-        )
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        raise AttributeError("modules are read-only inside a reward snippet")
-
-    def __delattr__(self, name: str) -> None:
-        raise AttributeError("modules are read-only inside a reward snippet")
-
-
-# Façades are immutable and their exports never change, so build each one once.
-_safe_module_cache: dict[str, _SafeModule] = {}
-
-
-def safe_module(root: str) -> _SafeModule:
-    """The _SafeModule façade for an allowlisted module root. Raises ImportError for
-    anything not in _MODULE_EXPORTS."""
-    cached = _safe_module_cache.get(root)
-    if cached is not None:
-        return cached
-    names = _MODULE_EXPORTS.get(root)
-    if names is None:
-        raise ImportError(f"import of {root!r} is not allowed in a reward snippet")
-    if root == "scoring":
-        source: Any = scoring  # our in-process eval.py mirror; no sys.modules touch
-    else:
-        import importlib
-
-        source = importlib.import_module(root)
-    proxy = _SafeModule(root, {n: getattr(source, n) for n in names if hasattr(source, n)})
-    _safe_module_cache[root] = proxy
-    return proxy
-
-
-def _safe_import(name: str, globals=None, locals=None, fromlist=(), level=0):  # noqa: A002
-    """The reward sandbox's `__import__`: only the allowlisted modules resolve, and
-    they resolve to a _SafeModule façade rather than the real module, so `import
-    collections` cannot become `collections._sys.modules["os"]`. Submodule paths are
-    rejected outright — every allowlisted module is a single top-level name."""
-    root = name.split(".")[0]
-    if root != name:
-        raise ImportError(
-            f"import of the submodule {name!r} is not allowed in a reward snippet"
-        )
-    return safe_module(root)
+# Builtins a pure scoring function legitimately needs — the sandbox child's list
+# (sandbox_runner.SAFE_BUILTIN_NAMES), shared so validation and execution agree.
+_SAFE_BUILTIN_NAMES = SAFE_BUILTIN_NAMES
 
 
 def _reward_sandbox_globals() -> dict[str, Any]:
-    """Fresh exec-globals whose `__builtins__` is the curated safe subset. With
-    _safe_import's façades, this is the real trust boundary for the in-process
-    dry-run — validate_snippet is the author-time error message, not the boundary."""
-    import builtins as _b
+    """Fresh exec-globals whose `__builtins__` is the curated safe subset, with
+    `scoring` bound to a read-only façade over our in-process eval.py mirror.
 
-    safe = {n: getattr(_b, n) for n in _SAFE_BUILTIN_NAMES if hasattr(_b, n)}
-    safe["__import__"] = _safe_import
-    return {"__builtins__": safe}
+    This is NOT a trust boundary and never was — a curated `__builtins__` cannot be
+    one. The boundary is the credential-free child process in `sandbox_runner`,
+    which builds the SAME namespace; nothing in this process executes a snippet in
+    it. Kept so that the two sides agree on what a snippet may see."""
+    return sandbox_globals(scoring)
+
+
+def safe_module(root: str) -> Any:
+    """The read-only façade for an allowlisted module root, exactly as the sandbox
+    child hands it to a snippet. Raises ImportError for anything not in
+    _MODULE_EXPORTS."""
+    if root not in _ALLOWED_IMPORTS:
+        raise ImportError(f"import of {root!r} is not allowed in a reward snippet")
+    return _reward_sandbox_globals()["__builtins__"]["__import__"](root)
 
 
 # Which ground_truth task each PRESET reward can actually grade. gsm8k/prime_math
@@ -450,47 +433,91 @@ def reward_domain_warning(
 
 
 def try_reward(snippet: str, response: str, ground_truth: str) -> float:
-    """Score ONE (response, ground_truth) pair with a reward snippet — IN-PROCESS,
-    no AWS — so the user can preview what the deployed Lambda would return before
-    launching a billable GRPO run. Mirrors reward_templates/handler._score_one
-    EXACTLY (same extraction of the response, same NaN/inf guard + [0,1] clamp) so
-    the dry-run number matches the real reward at training time.
+    """Score ONE (response, ground_truth) pair with a reward snippet — no AWS — so
+    the user can preview what the deployed Lambda would return before launching a
+    billable GRPO run. Mirrors reward_templates/handler EXACTLY (same extraction of
+    the response, same NaN/inf guard + [0,1] clamp) so the dry-run number matches
+    the real reward at training time.
 
-    The snippet is validated AND exec'd inside a restricted-`__builtins__` sandbox
-    (see _reward_sandbox_globals): only safe builtins and an allowlist-gated
-    `__import__` are in scope, and that `__import__` yields _SafeModule façades
-    rather than real modules, so a snippet cannot walk from an allowlisted module
-    into the interpreter (the `collections._sys.modules` path). This runs IN the
-    privileged backend Lambda — a higher trust boundary than the per-user reward
-    Lambda at training time — whose role can read the Hugging Face token secret,
-    read and write every tenant's S3 prefix, and create SageMaker training jobs.
-    Treat it as hardened, not as a proven sandbox: executing user-authored Python
-    in-process is a defence-in-depth posture, and the stronger design is to run the
-    dry-run in the same throwaway least-privilege reward Lambda the deploy path
-    already builds. `scoring` is bound directly and also importable via `import
+    The snippet runs OUT OF PROCESS, in a child interpreter with no AWS credentials
+    and no importable platform code (see sandbox_runner). It does not run here, in
+    the backend Lambda — whose role can read the Hugging Face token secret, read and
+    write every tenant's S3 prefix, and create SageMaker training jobs — because an
+    AST allowlist, a restricted `__builtins__` and module façades read like a jail
+    and are not one. All three are kept, as defence in depth and for an actionable
+    editor error, but the credential-free child is what makes an untrusted snippet
+    safe to run. `scoring` is bound directly and also importable via `import
     scoring`, matching the deployed handler where scoring.py is packaged flat.
+
     Raises RewardError on an invalid/raising snippet so the caller can surface an
     actionable message (the deployed handler would instead score 0.0 per-row, but
-    for a dry-run the user wants to SEE the error)."""
+    for a dry-run the user wants to SEE the error). The child's wall-clock deadline
+    covers the module-level exec AND the reward() call — top-level snippet code runs
+    at load time, so a loop there hangs just as hard as one inside reward() — and a
+    timeout surfaces as a RewardError (→ 400) like any other snippet fault.
+
+    On AWS Lambda the store's scratch folder is emptied in front of the spawn and
+    again behind the child's end (see _empty_scratch): the child shares the
+    backend's local disk, and nothing of another request may stand on it."""
+    from .sandbox_runner import run_snippet
+    from .snippet_guard import snippet_timeout_sec
+
     validate_snippet(snippet)
-    ns: dict[str, Any] = _reward_sandbox_globals()
-    # The façade, not the live module — binding the real `scoring` here would hand
-    # back a module object and undo _safe_import's whole purpose.
-    ns["scoring"] = safe_module("scoring")
+    _empty_scratch("could not start: the backend could not empty its scratch folder "
+                   "first, so the snippet was not run")
     try:
-        exec(compile(snippet, "<reward-snippet>", "exec"), ns)  # noqa: S102 — sandboxed builtins, validated snippet
-    except Exception as e:  # noqa: BLE001
-        raise RewardError(f"reward snippet failed to load: {e}") from e
-    fn = ns.get("reward")
-    if not callable(fn):
-        raise RewardError("snippet must define a function `reward(response, ground_truth)`")
+        out = run_snippet(snippet, [(response or "", ground_truth or "")],
+                          timeout=snippet_timeout_sec())
+    finally:
+        _empty_scratch("ran, but the backend could not empty its scratch folder "
+                       "afterwards, so its answer is withheld")
+    if out.timed_out:
+        raise RewardError(_timeout_message(snippet_timeout_sec(), "The reward snippet"))
+    if out.load_error:
+        raise RewardError(out.load_error)
+    if not out.results:  # pragma: no cover — one pair in, one result out
+        raise RewardError("the reward sandbox returned no score for this sample")
+    first = out.results[0]
+    if "error" in first:
+        raise RewardError(f"reward() raised on this sample: {first['error']}")
+    return max(0.0, min(1.0, float(first.get("score") or 0.0)))
+
+
+def _empty_scratch(refusal: str) -> None:
+    """On AWS Lambda, remove every working copy the store keeps on the local disk.
+
+    The sandbox child runs as the backend's own user on the backend's own disk. In
+    the cloud store a working copy of a key stays under the scratch root after its
+    request, and a warm execution environment serves one user after another — so a
+    snippet that got out of every guard in the child would meet earlier users'
+    copies there, and a name it moved or linked under that root would travel with
+    a later commit. Called in front of the spawn, so the child meets nothing, and
+    behind the child's end, so nothing the child laid stays.
+
+    Only on Lambda, where one request runs at a time; in a long-lived server
+    another request of this process may be at work in its own copy, and nothing is
+    emptied there. The local store has no scratch (its workdir is the data) and
+    removes nothing. Where the folder cannot be emptied the dry run is refused: a
+    boundary with a known hole is not one."""
+    if not os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        return
+    from .store import get_store
+
     try:
-        val = float(fn(response or "", ground_truth or ""))
-    except Exception as e:  # noqa: BLE001
-        raise RewardError(f"reward() raised on this sample: {e}") from e
-    if val != val or val in (float("inf"), float("-inf")):  # NaN/inf guard
-        val = 0.0
-    return max(0.0, min(1.0, val))
+        get_store().empty_scratch()
+    except Exception as e:  # noqa: BLE001 — refused in plain words, whatever went wrong
+        raise RewardError(f"The reward dry run {refusal} — a platform fault, not a "
+                          "fault of the snippet.") from e
+
+
+def _timeout_message(seconds: float, what: str) -> str:
+    """The one wording for "your snippet was stopped", so it stays searchable on
+    "time limit"."""
+    return (
+        f"{what} exceeded its {seconds:g}s time limit and was stopped. Look for an "
+        "unbounded loop, or scoring logic whose cost grows with the input length "
+        "(an administrator can raise the limit)."
+    )
 
 
 def _fill_reward_prompt(prompt_text: str, prompt: str, response: str) -> str:
@@ -777,13 +804,16 @@ def validate_reward_prompt(prompt: str) -> None:
 
 
 def build_lambda_zip(snippet: str) -> bytes:
-    """Package the reward Lambda: handler.py + scoring.py + the user's snippet as
-    user_reward.py. Pure (no AWS) so it's unit-testable. Validates first."""
+    """Package the reward Lambda: handler.py + scoring.py + sandbox_runner.py (the
+    SAME sandbox the dry run uses; the handler runs the snippet through it) + the
+    user's snippet as user_reward.py. Pure (no AWS) so it's unit-testable.
+    Validates first."""
     validate_snippet(snippet)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("handler.py", (_TEMPLATE_DIR / "handler.py").read_text(encoding="utf-8"))
         zf.writestr("scoring.py", (_TEMPLATE_DIR / "scoring.py").read_text(encoding="utf-8"))
+        zf.writestr("sandbox_runner.py", (_TEMPLATE_DIR.parent / "sandbox_runner.py").read_text(encoding="utf-8"))
         zf.writestr("user_reward.py", snippet)
     return buf.getvalue()
 

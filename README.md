@@ -536,16 +536,25 @@ Points worth reviewing before you expose a deployment to anyone else:
   onboarded. The 30 curated catalog rows opt in explicitly, because several of them (MiniCPM4, GLM-4,
   GLM-Z1, InternLM2.5, Phi-3.5/4-mini, LFM2) cannot load otherwise. To onboard a custom model that
   needs it, set `"trustRemoteCode": true` on its stored record deliberately.
-- The reward-function dry-run (`POST /api/reward-functions/try`) executes a user-supplied Python
-  snippet in-process in the API Lambda. Three guards apply: an AST pass that rejects every private
-  (`_`-prefixed) identifier and all non-allowlisted imports, a restricted `__builtins__` with no
-  `eval`/`exec`/`open`/`getattr`, and an `__import__` that returns read-only module façades instead
-  of real modules — a real module is a route back into the interpreter, since `collections._sys` is
-  the `sys` module. Treat this as defence in depth rather than a proven sandbox: the API Lambda's
-  role can read the Hugging Face token secret, read and write every tenant's S3 prefix, and create
-  SageMaker training jobs, so the stronger design is to run the dry-run in the same throwaway
-  least-privilege Lambda the deploy path already builds. Review
-  `backend/app/reward_functions.py` against your own threat model before exposing a deployment.
+- The reward-function dry-run (`POST /api/reward-functions/try`) runs a user-supplied Python
+  snippet in a short-lived child process of the API Lambda, never in the API's own process
+  (`backend/app/sandbox_runner.py`). The child gets an allowlisted environment with no AWS
+  credentials, cannot read the API process's memory or environment through `/proc`, cannot fork,
+  cannot open a file or a socket once the snippet runs, and is killed with everything it started
+  at a wall-clock limit (`SLM_SNIPPET_TIMEOUT_SEC`, default 5 seconds). On Lambda the store's
+  scratch folder (`SLM_SCRATCH_DIR`) is emptied before and after each dry run, so the child never
+  shares the local disk with an earlier request's working copies. The Lambda of a deployed reward
+  function runs the snippet through the same sandbox. Three guards remain as defence in depth and
+  for a clear editor error, not as the boundary: an AST pass that rejects every private
+  (`_`-prefixed) identifier, every string literal containing `__`, `match` statements,
+  interpreter-introspection attributes and all non-allowlisted imports; a restricted
+  `__builtins__` with no `eval`/`exec`/`open`/`getattr`; and an `__import__` that returns
+  read-only module façades instead of real modules. What the child is not: a separate
+  least-privilege function. It runs as the API Lambda's own user, so a snippet that defeated
+  every guard could still delete or rename files that user owns and signal its processes, and a
+  long-lived (non-Lambda) server that uses the cloud store does not empty the scratch folder.
+  Review `backend/app/sandbox_runner.py` against your own threat model before exposing a
+  deployment.
 - The data S3 bucket has a CORS rule allowing GET and PUT from any origin, for presigned uploads.
 - Long backend operations run inside the API Lambda under API Gateway's 29-second integration
   timeout. Very large eval sets need the async kick-off and poll path the worker Lambda provides.

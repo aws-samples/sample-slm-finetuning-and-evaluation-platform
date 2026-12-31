@@ -7,6 +7,7 @@ not touched — these check the LOGIC (what gets packaged, what's rejected, what
 registry persists), not real Lambda/Evaluator creation (that's a real-run check)."""
 import io
 import json
+import sys
 import zipfile
 
 import pytest
@@ -42,22 +43,23 @@ def test_scoring_score_metrics():
 
 # --- reward Lambda handler envelope normalisation --------------------------
 
-def _load_handler(monkeypatch):
-    """Import the handler template with a stub user_reward (it imports it at load).
-    The handler.py + scoring.py live in app/reward_templates and are packaged into
-    the Lambda zip verbatim, so testing them here covers the deployed artifact."""
-    import sys
-    import types as _t
-    from pathlib import Path
+def _load_handler(monkeypatch, snippet=None, tmp_path=None):
+    """Import the handler from a REAL build_lambda_zip extraction (the deployed
+    artifact: handler.py + scoring.py + sandbox_runner.py + user_reward.py), so
+    the snippet really runs through the sandbox child, exactly as in the Lambda."""
     import importlib.util
+    import tempfile
+    from pathlib import Path
 
-    stub = _t.ModuleType("user_reward")
-    stub.reward = lambda response, ground_truth: 1.0 if str(response).strip() == str(ground_truth).strip() else 0.0
-    monkeypatch.setitem(sys.modules, "user_reward", stub)
-    # scoring is imported by snippets via `import scoring`; make it importable too.
-    tmpl = Path(__file__).resolve().parents[1] / "app" / "reward_templates"
-    monkeypatch.syspath_prepend(str(tmpl))
-    spec = importlib.util.spec_from_file_location("_reward_handler", tmpl / "handler.py")
+    from app.reward_functions import build_lambda_zip
+
+    snippet = snippet or ("def reward(response, ground_truth):\n"
+                          "    return 1.0 if str(response).strip() == str(ground_truth).strip() else 0.0\n")
+    root = Path(tmp_path) if tmp_path is not None else Path(tempfile.mkdtemp(prefix="reward-zip-"))
+    with zipfile.ZipFile(io.BytesIO(build_lambda_zip(snippet))) as zf:
+        zf.extractall(root)
+    monkeypatch.setenv("SLM_SANDBOX_MEM_MB", "0")  # the child's address-space cap is not under test here
+    spec = importlib.util.spec_from_file_location("_reward_handler", root / "handler.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -190,7 +192,7 @@ def test_validate_snippet_rejects_aliased_builtins():
     a blocklist. Rejecting `eval(...)` at the CALL SITE was bypassable by renaming:
     `e = eval` produces no ast.Call whose func is a forbidden Name, and the payload
     string passed to it is never AST-visited. That mattered most on the DEPLOY path,
-    where build_lambda_zip packages the snippet into a Lambda that imports it with
+    where build_lambda_zip packaged the snippet into a Lambda that imported it with
     full builtins and no sandbox. Every free name a snippet reads must now be one it
     bound itself, a safe builtin, or an allowlisted module."""
     from app.reward_functions import RewardError, validate_snippet
@@ -319,13 +321,18 @@ def test_metric_reward_snippet_roundtrips():
 
 # --- Lambda packaging ------------------------------------------------------
 
-def test_build_lambda_zip_contains_three_files():
+def test_build_lambda_zip_contains_the_handler_scoring_sandbox_and_snippet():
+    from pathlib import Path
+
     from app.reward_functions import build_lambda_zip
     snip = "def reward(response, ground_truth):\n    return 1.0\n"
     data = build_lambda_zip(snip)
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         names = set(zf.namelist())
-        assert {"handler.py", "scoring.py", "user_reward.py"} <= names
+        assert {"handler.py", "scoring.py", "sandbox_runner.py", "user_reward.py"} == names
+        # the sandbox in the zip is the backend's own file, byte for byte
+        own = Path(__file__).resolve().parents[1] / "app" / "sandbox_runner.py"
+        assert zf.read("sandbox_runner.py") == own.read_bytes()
         # the user's snippet is verbatim user_reward.py
         assert zf.read("user_reward.py").decode() == snip
 
@@ -748,3 +755,42 @@ def test_try_prompt_endpoint_caps_samples(monkeypatch):
         prompt=RUBRIC, samples=[{"prompt": "p", "response": f"r{i}"} for i in range(50)])
     m.try_reward_prompt_fn(req)
     assert calls["n"] == m._MAX_DRYRUN_SAMPLES  # capped, not 50
+
+
+# --- the reward Lambda runs the snippet in the sandbox ----------------------
+
+def test_the_reward_lambda_runs_the_snippet_in_the_sandbox_not_in_process(monkeypatch, tmp_path):
+    """The handler hands the WHOLE batch to sandbox_runner.run_snippet (one child
+    interpreter, the dry run's sandbox) instead of importing the snippet into its
+    own process; a row whose reward() raises scores 0.0 and the other rows still
+    score."""
+    h = _load_handler(monkeypatch, snippet=(
+        "def reward(response, ground_truth):\n"
+        "    if response == 'boom':\n"
+        "        raise ValueError('bad row')\n"
+        "    return 1.0 if response == ground_truth else 0.0\n"), tmp_path=tmp_path)
+    assert "user_reward" not in sys.modules or sys.modules["user_reward"].__file__ != str(tmp_path / "user_reward.py")
+    calls = []
+    real = h.sandbox_runner.run_snippet
+
+    def _spy(snippet, pairs, *, timeout):
+        calls.append((snippet, list(pairs), timeout))
+        return real(snippet, pairs, timeout=timeout)
+
+    monkeypatch.setattr(h.sandbox_runner, "run_snippet", _spy)
+    out = json.loads(h.handler({"batch": [
+        {"id": "a", "messages": [{"role": "assistant", "content": "x"}], "reference_answer": "y"},
+        {"id": "b", "messages": [{"role": "assistant", "content": "boom"}], "reference_answer": "x"},
+        {"id": "c", "messages": [{"role": "assistant", "content": "x"}], "reference_answer": "x"},
+    ]}, None)["body"])
+    assert {r["id"]: r["aggregate_reward_score"] for r in out} == {"a": 0.0, "b": 0.0, "c": 1.0}
+    assert len(calls) == 1 and calls[0][1] == [("x", "y"), ("boom", "x"), ("x", "x")] and 0 < calls[0][2] <= 50
+    assert "def reward" in calls[0][0]
+
+
+def test_the_reward_lambda_fails_loudly_when_the_snippet_cannot_load(monkeypatch, tmp_path):
+    """A snippet that cannot load must not train a model on silent zero rewards."""
+    h = _load_handler(monkeypatch, snippet="def reward(response, ground_truth):\n    return 1.0\n", tmp_path=tmp_path)
+    (tmp_path / "user_reward.py").write_text("def not_reward(a, b):\n    return 1.0\n")
+    with pytest.raises(RuntimeError, match="could not run"):
+        h.handler({"batch": [{"id": "a", "messages": [], "reference_answer": ""}]}, None)

@@ -18,23 +18,41 @@ from model-customize-evaluation-preset-custom-scorers.html):
           ])}
 
 The user's reward logic is in user_reward.py as `reward(response, ground_truth)
--> float` (generated from the snippet authored in the UI). `scoring` (eval.py's
-extraction + metrics) is importable by that snippet. Every per-row call is wrapped
-in try/except → a bad/raising reward scores 0.0 and is logged, so one bad row can
-never crash the GRPO loop (which would fail the whole — billable — training job).
+-> float` (generated from the snippet authored in the UI). It runs through the
+SAME sandbox as the platform's dry run (POST /api/reward-functions/try):
+sandbox_runner.py ships in this zip and executes the snippet in a short-lived
+child interpreter with restricted builtins, the import allowlist, a wall-clock
+limit and a memory cap - never in this Lambda's own process, where it would hold
+the function's AWS credentials. `scoring` (eval.py's extraction + metrics) is
+importable by that snippet through the sandbox's facade. One raising row scores
+0.0 and is logged, so one bad row can never crash the GRPO loop (which would fail
+the whole - billable - training job); a snippet that cannot LOAD, or a batch that
+runs past its time limit, raises so the failure is loud and immediate rather than
+a silent run on zero rewards.
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
+import sys
+from pathlib import Path
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-# The user's reward(response, ground_truth) -> float. Imported at module load so
-# an import-time error in the snippet surfaces immediately (fail fast on deploy),
-# not silently per-row.
-from user_reward import reward  # noqa: E402
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:  # sandbox_runner.py and scoring.py ship beside this file
+    sys.path.insert(0, str(_HERE))
+import sandbox_runner  # noqa: E402
+
+_SNIPPET_PATH = _HERE / "user_reward.py"
+# Under the Lambda's own 60 s timeout; the loop invokes once per rollout batch.
+_BATCH_TIMEOUT_SEC = float(os.environ.get("SLM_REWARD_TIMEOUT_SEC", "50"))
+
+
+def _snippet() -> str:
+    return _SNIPPET_PATH.read_text(encoding="utf-8")
 
 
 def _response_text(messages) -> str:
@@ -58,25 +76,6 @@ def _ground_truth(reference_answer) -> str:
                 return str(reference_answer[k] or "")
         return json.dumps(reference_answer)
     return str(reference_answer if reference_answer is not None else "")
-
-
-def _score_one(item: dict) -> dict:
-    rid = item.get("id")
-    response = _response_text(item.get("messages"))
-    gt = _ground_truth(item.get("reference_answer"))
-    try:
-        val = float(reward(response, gt))
-        if val != val or val in (float("inf"), float("-inf")):  # NaN/inf guard
-            val = 0.0
-    except Exception as e:  # noqa: BLE001 — a bad row scores 0, never kills the run
-        logger.warning("reward() raised for id=%s: %s", rid, e)
-        val = 0.0
-    val = max(0.0, min(1.0, val))
-    return {
-        "id": rid,
-        "aggregate_reward_score": val,
-        "metrics_list": [{"name": "custom_reward", "value": val, "type": "reward"}],
-    }
 
 
 def _extract_batch(event):
@@ -105,7 +104,44 @@ def _extract_batch(event):
     return []
 
 
+def _row(rid, val: float) -> dict:
+    if val != val or val in (float("inf"), float("-inf")):  # NaN/inf guard
+        val = 0.0
+    val = max(0.0, min(1.0, float(val)))
+    return {
+        "id": rid,
+        "aggregate_reward_score": val,
+        "metrics_list": [{"name": "custom_reward", "value": val, "type": "reward"}],
+    }
+
+
+def _timeout(context) -> float:
+    """The batch's wall-clock budget: the configured limit, or what is left of
+    the invocation minus a margin for the reply."""
+    budget = _BATCH_TIMEOUT_SEC
+    try:
+        remaining = context.get_remaining_time_in_millis() / 1000.0 - 5.0
+        if remaining > 0:
+            budget = min(budget, remaining)
+    except Exception:  # noqa: BLE001 - no context (deploy-time validation, tests)
+        pass
+    return max(1.0, budget)
+
+
 def handler(event, context):  # noqa: ANN001 — Lambda signature
-    batch = _extract_batch(event)
-    results = [_score_one(it) for it in batch if isinstance(it, dict)]
+    items = [it for it in _extract_batch(event) if isinstance(it, dict)]
+    pairs = [(_response_text(it.get("messages")), _ground_truth(it.get("reference_answer"))) for it in items]
+    res = sandbox_runner.run_snippet(_snippet(), pairs, timeout=_timeout(context))
+    if res.load_error:
+        raise RuntimeError(f"the reward snippet could not run: {res.load_error}")
+    if res.timed_out:
+        raise RuntimeError(f"the reward snippet ran past its {_timeout(context):.0f} s limit for a batch of {len(pairs)}")
+    results = []
+    for it, out in zip(items, res.results):
+        rid = it.get("id")
+        if "error" in out:
+            logger.warning("reward() raised for id=%s: %s", rid, out["error"])
+            results.append(_row(rid, 0.0))
+        else:
+            results.append(_row(rid, out.get("score", 0.0)))
     return {"statusCode": 200, "body": json.dumps(results)}
