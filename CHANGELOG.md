@@ -15,6 +15,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   including the unauthenticated `/api/health`, failed with `Runtime.InvalidEntrypoint`. In the UI
   this showed as "500" toasts on the first data load.
 
+## [1.0.1] - 2026-12-31
+
+### Security
+
+- The reward-function dry run (`POST /api/reward-functions/try`) now runs the user's snippet in a
+  short-lived child process instead of the API process. The child has no AWS credentials, a time
+  limit (`SLM_SNIPPET_TIMEOUT_SEC`, default 5 seconds) and a memory limit, cannot fork, and cannot
+  open a file or a socket once the snippet runs. On AWS Lambda the store's scratch folder is
+  emptied before and after each dry run. The snippet checker refuses more constructs: a string
+  literal containing `__`, frame and traceback attributes, `mro` and `match` statements. The
+  Lambda of a deployed reward function runs the snippet through the same sandbox. Redeploy the
+  backend to pick this up; a reward function that is already deployed keeps its current code
+  until it is deployed again.
+
 ## [1.0.0] - 2026-08-28
 
 Initial public release of the SLM Finetuning and Evaluation Platform.
